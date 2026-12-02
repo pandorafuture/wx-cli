@@ -266,3 +266,7 @@ wx-cli/
 - `wx-cli key list` 确认密钥正确
 - `wx-cli info <db>` 检查文件是否为加密状态
 - 确认 WeChat 版本不低于 4.1.7
+
+
+结构图：
+<img width="762" height="525" alt="image" src="https://github.com/user-attachments/assets/f562024f-fe02-46dd-97b4-5c2ddfd17041" />
