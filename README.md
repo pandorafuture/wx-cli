@@ -35,6 +35,39 @@ wx-cli 提供了最关键的两样东西：完整的历史上下文，以及持�
 - 长驻服务可复用已打开的数据库，适合高频查询和定时记忆任务；
 - 所有能力都以本地数据为中心，便于控制隐私边界。
 
+## 工作原理
+
+```mermaid
+flowchart LR
+    subgraph mac["你的 Mac"]
+        wechat["微信客户端"]
+        db[("本地聊天库<br/>加密存储")]
+
+        subgraph wxcli["wx-cli"]
+            core["解密与查询<br/>密钥只存本机"]
+            cli["命令行<br/>文本 / JSON"]
+            rest["REST API"]
+            sse["SSE 实时事件"]
+            core --> cli & rest & sse
+        end
+
+        wechat -->|"写入"| db
+        wechat -.->|"登录时提取密钥"| core
+        db -->|"只读读取"| core
+    end
+
+    agent["Agent 与自动化"]
+    cli -->|"查询 / 搜索 / 导出"| agent
+    rest -->|"查询 / 时间线 / 媒体"| agent
+    sse -->|"新消息推送"| agent
+```
+
+- **提取密钥**：`wx-cli key extract` 会重启微信，在登录时捕获数据库密钥并保存到本机配置目录，之后的命令直接复用。
+- **只读读取**：wx-cli 用密钥以只读方式打开微信的加密数据库，不会写入或改动聊天数据。
+- **对外提供**：历史消息通过命令行和 REST API 查询，新消息通过 `watch` 或 SSE 实时推送。
+
+wx-cli 不走微信协议，也不收发消息，只读取这台 Mac 上已有的本地数据。
+
 ## 支持范围
 
 - **平台**：macOS（arm64 / Apple Silicon）
