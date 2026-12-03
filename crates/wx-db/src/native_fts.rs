@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::error::DbError;
 use crate::fts::build_fts_query;
-use crate::model::split_local_type;
+use crate::model::{is_group_chat, split_local_type, SortOrder};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -73,6 +73,174 @@ pub fn load_name2id(conn: &Connection) -> Result<HashMap<i64, String>, DbError> 
 }
 
 // ---------------------------------------------------------------------------
+// Search filter
+// ---------------------------------------------------------------------------
+
+/// Conversation kind used to narrow a search to private chats or group chats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatType {
+    /// Any conversation that is not a group chat.
+    Private,
+    /// Group chats (`*@chatroom`).
+    Group,
+}
+
+impl ChatType {
+    /// Classify a talker wxid.
+    pub fn of(talker: &str) -> Self {
+        if is_group_chat(talker) {
+            ChatType::Group
+        } else {
+            ChatType::Private
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChatType::Private => "private",
+            ChatType::Group => "group",
+        }
+    }
+}
+
+/// Optional constraints applied to a message search.
+///
+/// The same filter drives both the native FTS path (pushed down into SQL) and the
+/// scan fallback (applied through [`SearchFilter::matches`]), so both paths agree.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    /// Inclusive lower bound on `create_time` (Unix seconds).
+    pub since: Option<i64>,
+    /// Inclusive upper bound on `create_time` (Unix seconds).
+    pub until: Option<i64>,
+    /// Restrict to these conversations (talker wxids). Empty = all conversations.
+    pub talkers: Vec<String>,
+    /// Restrict to these senders (wxids). Empty = all senders.
+    pub senders: Vec<String>,
+    /// Restrict to private chats or group chats.
+    pub chat_type: Option<ChatType>,
+    /// Result ordering by time. Default: newest first.
+    pub order: SortOrder,
+}
+
+impl SearchFilter {
+    /// Whether a message with the given talker / sender / time passes this filter.
+    pub fn matches(&self, talker: &str, sender: &str, create_time: i64) -> bool {
+        self.matches_talker(talker)
+            && self.since.is_none_or(|since| create_time >= since)
+            && self.until.is_none_or(|until| create_time <= until)
+            && (self.senders.is_empty() || self.senders.iter().any(|s| s == sender))
+    }
+
+    /// Whether a conversation passes the talker-level part of this filter.
+    pub fn matches_talker(&self, talker: &str) -> bool {
+        (self.talkers.is_empty() || self.talkers.iter().any(|t| t == talker))
+            && self.chat_type.is_none_or(|ct| ChatType::of(talker) == ct)
+    }
+
+    /// Build the SQL fragment appended to each shard's `WHERE ... MATCH ?1`.
+    ///
+    /// Bound values are pushed onto `params` and referenced by explicit `?N`
+    /// indices so the same fragment can be repeated for every shard.
+    fn sql_clause(&self, params: &mut Vec<rusqlite::types::Value>) -> String {
+        use rusqlite::types::Value;
+
+        let mut sql = String::new();
+        if let Some(since) = self.since {
+            params.push(Value::Integer(since));
+            sql.push_str(&format!(" AND create_time >= ?{}", params.len()));
+        }
+        if let Some(until) = self.until {
+            params.push(Value::Integer(until));
+            sql.push_str(&format!(" AND create_time <= ?{}", params.len()));
+        }
+        for (column, names) in [("session_id", &self.talkers), ("sender_id", &self.senders)] {
+            if names.is_empty() {
+                continue;
+            }
+            let placeholders: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    params.push(Value::Text(name.clone()));
+                    format!("?{}", params.len())
+                })
+                .collect();
+            sql.push_str(&format!(
+                " AND {column} IN (SELECT rowid FROM name2id WHERE username IN ({}))",
+                placeholders.join(",")
+            ));
+        }
+        match self.chat_type {
+            Some(ChatType::Group) => sql.push_str(
+                " AND session_id IN (SELECT rowid FROM name2id WHERE username LIKE '%@chatroom')",
+            ),
+            Some(ChatType::Private) => sql.push_str(
+                " AND session_id NOT IN \
+                 (SELECT rowid FROM name2id WHERE username LIKE '%@chatroom')",
+            ),
+            None => {}
+        }
+        sql
+    }
+}
+
+/// Per-conversation hit summary produced by [`count_message_fts_by_talker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkerHitCount {
+    /// Resolved wxid or chatroom identifier.
+    pub talker: String,
+    /// Number of matching messages in this conversation.
+    pub hits: usize,
+    /// `create_time` of the most recent matching message.
+    pub last_create_time: i64,
+}
+
+/// Result of a per-conversation hit count.
+#[derive(Debug, Clone)]
+pub struct TalkerCountResult {
+    /// Conversations ordered by hits (desc), then most recent hit (desc).
+    pub items: Vec<TalkerHitCount>,
+    /// Number of conversations with at least one hit (before limit/offset).
+    pub total_talkers: usize,
+    /// Total matching messages across all conversations.
+    pub total_hits: usize,
+}
+
+/// Order talker counts by hits (desc), most recent hit (desc), then talker for stability.
+pub fn sort_talker_counts(items: &mut [TalkerHitCount]) {
+    items.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| b.last_create_time.cmp(&a.last_create_time))
+            .then_with(|| a.talker.cmp(&b.talker))
+    });
+}
+
+const SHARD_TABLES: [&str; 4] = [
+    "message_fts_v4_0",
+    "message_fts_v4_1",
+    "message_fts_v4_2",
+    "message_fts_v4_3",
+];
+
+/// `SELECT {columns} FROM shard WHERE shard MATCH ?1 {filter}` across all 4 shards.
+fn union_all_shards(columns: &str, filter_sql: &str) -> String {
+    SHARD_TABLES
+        .iter()
+        .map(|table| format!("SELECT {columns} FROM {table} WHERE {table} MATCH ?1{filter_sql}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+}
+
+fn resolve_name(name2id: &HashMap<i64, String>, id: i64) -> String {
+    name2id
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("unknown:{id}"))
+}
+
+// ---------------------------------------------------------------------------
 // Message FTS search
 // ---------------------------------------------------------------------------
 
@@ -108,6 +276,28 @@ pub fn search_message_fts_with_cache(
     offset: usize,
     name2id_cache: Option<&HashMap<i64, String>>,
 ) -> Result<NativeFtsResult, DbError> {
+    search_message_fts_filtered(
+        conn,
+        keyword,
+        &SearchFilter::default(),
+        limit,
+        offset,
+        name2id_cache,
+    )
+}
+
+/// Search the native FTS database with time / conversation / sender / chat-type filters.
+///
+/// All filters are evaluated in SQL, so `total_hits` and pagination reflect the
+/// filtered result set.
+pub fn search_message_fts_filtered(
+    conn: &Connection,
+    keyword: &str,
+    filter: &SearchFilter,
+    limit: usize,
+    offset: usize,
+    name2id_cache: Option<&HashMap<i64, String>>,
+) -> Result<NativeFtsResult, DbError> {
     let fts_query = build_fts_query(keyword);
     if fts_query.is_empty() {
         return Ok(NativeFtsResult {
@@ -126,98 +316,127 @@ pub fn search_message_fts_with_cache(
         }
     };
 
-    // Build UNION ALL across all 4 shards (using real column names from message_fts.db)
-    let union_sql = "
-        SELECT acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time
-            FROM message_fts_v4_0 WHERE message_fts_v4_0 MATCH ?1
-        UNION ALL
-        SELECT acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time
-            FROM message_fts_v4_1 WHERE message_fts_v4_1 MATCH ?1
-        UNION ALL
-        SELECT acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time
-            FROM message_fts_v4_2 WHERE message_fts_v4_2 MATCH ?1
-        UNION ALL
-        SELECT acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time
-            FROM message_fts_v4_3 WHERE message_fts_v4_3 MATCH ?1
-        ORDER BY create_time DESC, sort_seq DESC, message_local_id DESC
-        LIMIT ?2 OFFSET ?3
-    ";
-
-    let count_sql = "
-        SELECT count(*) FROM (
-            SELECT 1 FROM message_fts_v4_0 WHERE message_fts_v4_0 MATCH ?1
-            UNION ALL
-            SELECT 1 FROM message_fts_v4_1 WHERE message_fts_v4_1 MATCH ?1
-            UNION ALL
-            SELECT 1 FROM message_fts_v4_2 WHERE message_fts_v4_2 MATCH ?1
-            UNION ALL
-            SELECT 1 FROM message_fts_v4_3 WHERE message_fts_v4_3 MATCH ?1
-        )
-    ";
+    let mut params = vec![rusqlite::types::Value::Text(fts_query)];
+    let filter_sql = filter.sql_clause(&mut params);
 
     // Count total matches
-    let total_hits: usize = conn.query_row(count_sql, rusqlite::params![fts_query], |row| {
-        row.get::<_, i64>(0)
-    })? as usize;
+    let count_sql = format!(
+        "SELECT count(*) FROM ({})",
+        union_all_shards("1", &filter_sql)
+    );
+    let total_hits: usize = conn.query_row(
+        &count_sql,
+        rusqlite::params_from_iter(params.iter()),
+        |row| row.get::<_, i64>(0),
+    )? as usize;
 
     // Fetch paginated results
-    let mut stmt = conn.prepare(union_sql)?;
+    let dir = filter.order.sql_keyword();
+    let limit_idx = params.len() + 1;
+    let offset_idx = params.len() + 2;
+    let union_sql = format!(
+        "{} ORDER BY create_time {dir}, sort_seq {dir}, message_local_id {dir} \
+         LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
+        union_all_shards(
+            "acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time",
+            &filter_sql,
+        )
+    );
+    params.push(rusqlite::types::Value::Integer(limit as i64));
+    params.push(rusqlite::types::Value::Integer(offset as i64));
 
-    let rows: Vec<(String, i64, i64, i64, i64, i64, i64)> = stmt
-        .query_map(
-            rusqlite::params![fts_query, limit as i64, offset as i64],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?, // acontent
-                    row.get::<_, i64>(1)?,    // message_local_id
-                    row.get::<_, i64>(2)?,    // sort_seq
-                    row.get::<_, i64>(3)?,    // local_type
-                    row.get::<_, i64>(4)?,    // session_id
-                    row.get::<_, i64>(5)?,    // sender_id
-                    row.get::<_, i64>(6)?,    // create_time
-                ))
-            },
-        )?
+    let mut stmt = conn.prepare(&union_sql)?;
+    let hits: Vec<NativeFtsHit> = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let local_type: i64 = row.get(3)?;
+            let (msg_type, sub_type) = split_local_type(local_type);
+            Ok(NativeFtsHit {
+                hit_type: FtsHitType::Message,
+                talker: resolve_name(name2id, row.get(4)?),
+                sender: resolve_name(name2id, row.get(5)?),
+                snippet: row.get(0)?,
+                create_time: row.get(6)?,
+                sort_seq: row.get(2)?,
+                message_local_id: row.get(1)?,
+                msg_type,
+                sub_type,
+                server_id: 0,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let hits: Vec<NativeFtsHit> = rows
-        .into_iter()
-        .map(
-            |(
-                snippet,
-                message_local_id,
-                sort_seq,
-                local_type,
-                session_id,
-                sender_id,
-                create_time,
-            )| {
-                let (msg_type, sub_type) = split_local_type(local_type);
-                let talker = name2id
-                    .get(&session_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("unknown:{session_id}"));
-                let sender = name2id
-                    .get(&sender_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("unknown:{sender_id}"));
-                NativeFtsHit {
-                    hit_type: FtsHitType::Message,
-                    talker,
-                    sender,
-                    snippet,
-                    create_time,
-                    sort_seq,
-                    message_local_id,
-                    msg_type,
-                    sub_type,
-                    server_id: 0,
-                }
-            },
-        )
-        .collect();
-
     Ok(NativeFtsResult { hits, total_hits })
+}
+
+/// Count matching messages per conversation instead of returning the messages.
+///
+/// Conversations are ordered by hit count (desc), then by their most recent hit (desc).
+/// `limit` / `offset` page through conversations. `filter.order` is not used.
+pub fn count_message_fts_by_talker(
+    conn: &Connection,
+    keyword: &str,
+    filter: &SearchFilter,
+    limit: usize,
+    offset: usize,
+    name2id_cache: Option<&HashMap<i64, String>>,
+) -> Result<TalkerCountResult, DbError> {
+    let fts_query = build_fts_query(keyword);
+    if fts_query.is_empty() {
+        return Ok(TalkerCountResult {
+            items: Vec::new(),
+            total_talkers: 0,
+            total_hits: 0,
+        });
+    }
+
+    let owned_name2id;
+    let name2id: &HashMap<i64, String> = match name2id_cache {
+        Some(cache) => cache,
+        None => {
+            owned_name2id = load_name2id(conn)?;
+            &owned_name2id
+        }
+    };
+
+    let mut params = vec![rusqlite::types::Value::Text(fts_query)];
+    let filter_sql = filter.sql_clause(&mut params);
+    let sql = format!(
+        "SELECT session_id, count(*), max(create_time) FROM ({}) GROUP BY session_id",
+        union_all_shards("session_id, create_time", &filter_sql)
+    );
+
+    // Group by rowid in SQL, then merge by resolved name: the number of conversations is
+    // small, and sorting here keeps the ordering identical to the scan fallback.
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut items: Vec<TalkerHitCount> = rows
+        .into_iter()
+        .map(|(session_id, hits, last_create_time)| TalkerHitCount {
+            talker: resolve_name(name2id, session_id),
+            hits: hits as usize,
+            last_create_time,
+        })
+        .collect();
+    sort_talker_counts(&mut items);
+
+    let total_talkers = items.len();
+    let total_hits = items.iter().map(|item| item.hits).sum();
+    let items = items.into_iter().skip(offset).take(limit).collect();
+
+    Ok(TalkerCountResult {
+        items,
+        total_talkers,
+        total_hits,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -474,5 +693,195 @@ mod tests {
             ids1.is_disjoint(&ids2),
             "Pagination overlap detected! page1={ids1:?}, page2={ids2:?}"
         );
+    }
+
+    /// Fixture: alice (private), a group, self; hits spread over time and senders.
+    fn filter_fixture() -> Connection {
+        let conn = open_fts_test_db();
+        conn.execute_batch(
+            "INSERT INTO name2id VALUES (1, 'wxid_alice');
+             INSERT INTO name2id VALUES (2, 'wxid_self');
+             INSERT INTO name2id VALUES (3, 'team@chatroom');
+             INSERT INTO name2id VALUES (4, 'wxid_bob');",
+        )
+        .unwrap();
+        // (shard, content, local_id, sort_seq, type, session, sender, time)
+        insert_row(&conn, 0, "apple one", 1, 100, 1, 1, 1, 1000); // alice → me
+        insert_row(&conn, 1, "apple two", 2, 200, 1, 1, 2, 2000); // me → alice
+        insert_row(&conn, 2, "apple three", 3, 300, 1, 3, 4, 3000); // bob in group
+        insert_row(&conn, 3, "apple four", 4, 400, 1, 3, 2, 4000); // me in group
+        insert_row(&conn, 0, "apple five", 5, 500, 1, 3, 1, 5000); // alice in group
+        insert_row(&conn, 1, "banana", 6, 600, 1, 3, 1, 6000); // no match
+        conn
+    }
+
+    fn filtered_ids(conn: &Connection, filter: &SearchFilter) -> (Vec<i64>, usize) {
+        let result = search_message_fts_filtered(conn, "apple", filter, 10, 0, None).unwrap();
+        (
+            result.hits.iter().map(|h| h.message_local_id).collect(),
+            result.total_hits,
+        )
+    }
+
+    #[test]
+    fn filter_time_range_is_inclusive_and_counts_filtered_total() {
+        let conn = filter_fixture();
+        let filter = SearchFilter {
+            since: Some(2000),
+            until: Some(4000),
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &filter), (vec![4, 3, 2], 3));
+    }
+
+    #[test]
+    fn filter_order_asc_reverses_results() {
+        let conn = filter_fixture();
+        let filter = SearchFilter {
+            order: SortOrder::Asc,
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &filter), (vec![1, 2, 3, 4, 5], 5));
+    }
+
+    #[test]
+    fn filter_by_talker_sender_and_chat_type() {
+        let conn = filter_fixture();
+
+        let in_group = SearchFilter {
+            talkers: vec!["team@chatroom".into()],
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &in_group), (vec![5, 4, 3], 3));
+
+        let two_talkers = SearchFilter {
+            talkers: vec!["team@chatroom".into(), "wxid_alice".into()],
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &two_talkers).1, 5);
+
+        let from_self = SearchFilter {
+            senders: vec!["wxid_self".into()],
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &from_self), (vec![4, 2], 2));
+
+        let private = SearchFilter {
+            chat_type: Some(ChatType::Private),
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &private), (vec![2, 1], 2));
+
+        let group_from_alice = SearchFilter {
+            chat_type: Some(ChatType::Group),
+            senders: vec!["wxid_alice".into()],
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &group_from_alice), (vec![5], 1));
+
+        let unknown_talker = SearchFilter {
+            talkers: vec!["wxid_nobody".into()],
+            ..Default::default()
+        };
+        assert_eq!(filtered_ids(&conn, &unknown_talker), (vec![], 0));
+    }
+
+    #[test]
+    fn filter_paginates_within_filtered_set() {
+        let conn = filter_fixture();
+        let filter = SearchFilter {
+            chat_type: Some(ChatType::Group),
+            ..Default::default()
+        };
+        let page = search_message_fts_filtered(&conn, "apple", &filter, 2, 1, None).unwrap();
+        assert_eq!(page.total_hits, 3);
+        let ids: Vec<i64> = page.hits.iter().map(|h| h.message_local_id).collect();
+        assert_eq!(ids, vec![4, 3]);
+    }
+
+    /// `SearchFilter::matches` (scan fallback) must agree with the SQL pushdown.
+    #[test]
+    fn filter_matches_agrees_with_sql() {
+        let conn = filter_fixture();
+        let filters = [
+            SearchFilter::default(),
+            SearchFilter {
+                since: Some(2000),
+                until: Some(4000),
+                ..Default::default()
+            },
+            SearchFilter {
+                talkers: vec!["wxid_alice".into()],
+                senders: vec!["wxid_self".into()],
+                ..Default::default()
+            },
+            SearchFilter {
+                chat_type: Some(ChatType::Private),
+                since: Some(1500),
+                ..Default::default()
+            },
+            SearchFilter {
+                chat_type: Some(ChatType::Group),
+                senders: vec!["wxid_bob".into(), "wxid_alice".into()],
+                ..Default::default()
+            },
+        ];
+        let all = search_message_fts(&conn, "apple", 10, 0).unwrap().hits;
+        for filter in &filters {
+            let mut expected: Vec<i64> = all
+                .iter()
+                .filter(|h| filter.matches(&h.talker, &h.sender, h.create_time))
+                .map(|h| h.message_local_id)
+                .collect();
+            expected.sort_unstable();
+            let (mut actual, total) = filtered_ids(&conn, filter);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "filter: {filter:?}");
+            assert_eq!(total, expected.len());
+        }
+    }
+
+    #[test]
+    fn count_by_talker_orders_by_hits_and_reports_last_hit() {
+        let conn = filter_fixture();
+        let result =
+            count_message_fts_by_talker(&conn, "apple", &SearchFilter::default(), 10, 0, None)
+                .unwrap();
+        assert_eq!(result.total_talkers, 2);
+        assert_eq!(result.total_hits, 5);
+        assert_eq!(
+            result.items,
+            vec![
+                TalkerHitCount {
+                    talker: "team@chatroom".into(),
+                    hits: 3,
+                    last_create_time: 5000,
+                },
+                TalkerHitCount {
+                    talker: "wxid_alice".into(),
+                    hits: 2,
+                    last_create_time: 2000,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn count_by_talker_applies_filter_and_paging() {
+        let conn = filter_fixture();
+        let filter = SearchFilter {
+            senders: vec!["wxid_self".into()],
+            ..Default::default()
+        };
+        let result = count_message_fts_by_talker(&conn, "apple", &filter, 1, 1, None).unwrap();
+        assert_eq!(result.total_talkers, 2);
+        assert_eq!(result.total_hits, 2);
+        // Equal hit counts → most recent hit first; offset 1 skips the group.
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].talker, "wxid_alice");
+
+        let empty = count_message_fts_by_talker(&conn, "  ", &SearchFilter::default(), 10, 0, None)
+            .unwrap();
+        assert_eq!((empty.total_talkers, empty.total_hits), (0, 0));
     }
 }

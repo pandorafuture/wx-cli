@@ -563,6 +563,8 @@ fn run_json(home: &Path, args: &[&str]) -> Value {
     let output = Command::new(bin())
         .args(args)
         .env("HOME", home)
+        // Never reuse a real server on the default port: these tests exercise local queries.
+        .env("WECHAT_CLI_SERVER_URL", "http://127.0.0.1:9")
         .output()
         .expect("run wx-cli");
     assert!(
@@ -579,6 +581,8 @@ fn run_failure(home: &Path, args: &[&str]) -> String {
     let output = Command::new(bin())
         .args(args)
         .env("HOME", home)
+        // Never reuse a real server on the default port: these tests exercise local queries.
+        .env("WECHAT_CLI_SERVER_URL", "http://127.0.0.1:9")
         .output()
         .expect("run failing wx-cli command");
     assert!(

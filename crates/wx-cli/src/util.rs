@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::cmd::thin_client::{ThinClient, ThinClientError, ThinClientOptions};
+use crate::cmd::thin_client::{ThinClient, ThinClientDecision, ThinClientError, ThinClientOptions};
 use wx_context::{AccountContext, DecryptRequest, DecryptStats, PersistentCache};
 
 type OpenDbAllResult = (
@@ -46,6 +46,32 @@ pub fn open_db_all(
             .execute_with_progress(&cache, progress)?;
         let db = wx_db::WechatDb::open(cache.decrypted_root())?;
         Ok((db, Some(cache), Some(stats)))
+    }
+}
+
+/// Open a WechatDb with pooled message-shard connections (the same way the server does).
+///
+/// For one-shot commands that query many conversations in a single run, such as
+/// `timeline`: without the pool every per-conversation query reopens its shards.
+pub fn open_db_all_pooled(
+    acct: &AccountContext,
+    progress: impl Fn(wx_context::DecryptProgress) + Send + Sync,
+) -> Result<(wx_db::WechatDb, Option<DecryptStats>), Box<dyn std::error::Error>> {
+    if acct.raw_key.is_some() {
+        eprintln!("Direct encrypted open (SQLCipher)");
+        let db = wx_context::open_encrypted_db_with_pool(acct)?;
+        Ok((db, None))
+    } else {
+        let params = &wx_decrypt::MACOS_4_1_7_31;
+        let cache = PersistentCache::new(acct, params)?;
+        let stats = DecryptRequest::new()
+            .all()
+            .execute_with_progress(&cache, progress)?;
+        let db = wx_db::WechatDb::open_with_pool(
+            cache.decrypted_root(),
+            wx_context::register_mm_fts_tokenizer,
+        )?;
+        Ok((db, Some(stats)))
     }
 }
 
@@ -148,10 +174,48 @@ pub fn try_remote_or_local<T>(
     local_fn: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
     label: &str,
 ) -> Result<T, Box<dyn std::error::Error>> {
+    try_remote_or_local_requiring(options, None, remote_fn, local_fn, label)
+}
+
+/// Like [`try_remote_or_local`], but when `required_capability` is set the server must
+/// advertise it in `/api/v1/health`. An older server would silently ignore the new query
+/// parameters and return unfiltered data, so the request is answered locally instead
+/// (or fails under `--server-only`).
+pub fn try_remote_or_local_requiring<T>(
+    options: &ThinClientOptions,
+    required_capability: Option<&str>,
+    remote_fn: impl FnOnce(&ThinClient) -> Result<T, ThinClientError>,
+    local_fn: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+    label: &str,
+) -> Result<T, Box<dyn std::error::Error>> {
     if options.is_enabled() {
         let client = ThinClient::new(options.clone());
-        match client.probe_health() {
-            Ok(()) => return remote_fn(&client).map_err(Into::into),
+        match client.probe_capabilities() {
+            Ok(capabilities) => {
+                let missing = required_capability
+                    .filter(|required| !capabilities.iter().any(|c| c == required));
+                match missing {
+                    None => return remote_fn(&client).map_err(Into::into),
+                    Some(capability) => {
+                        match crate::cmd::thin_client::missing_capability_decision(options.mode) {
+                            ThinClientDecision::FallbackToLocal => eprintln!(
+                                "note: running server is too old for these {label} options \
+                                 (missing capability \"{capability}\"), using local {label}; \
+                                 restart the server with this wx-cli version to use it"
+                            ),
+                            ThinClientDecision::Fail => {
+                                return Err(format!(
+                                    "the server at {} is too old for these {label} options \
+                                     (missing capability \"{capability}\"); restart it with \
+                                     this wx-cli version or drop --server-only",
+                                    options.base_url
+                                )
+                                .into())
+                            }
+                        }
+                    }
+                }
+            }
             Err(err) if err.should_fallback(options.mode) => {
                 eprintln!(
                     "note: remote server unavailable, falling back to local {label} ({})",
@@ -264,7 +328,10 @@ mod tests {
 
     #[test]
     fn format_month_zero() {
-        assert_eq!(format_month(0), "1970-01");
+        // Epoch 0 is still December 1969 in time zones west of UTC; mid-month is
+        // January 1970 everywhere.
+        assert_eq!(format_month(15 * 86_400), "1970-01");
+        assert!(matches!(format_month(0).as_str(), "1969-12" | "1970-01"));
     }
 
     #[test]

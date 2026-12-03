@@ -17,6 +17,7 @@ pub mod server;
 pub mod sessions;
 pub mod status;
 pub mod thin_client;
+pub mod timeline;
 pub mod watch;
 
 #[cfg(test)]

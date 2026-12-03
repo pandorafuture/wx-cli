@@ -3,22 +3,27 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Query, Request, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 use crate::cmd::server::types::{RuntimeAccountState, ServerHealthPayload};
-use crate::output::{JsonEnvelope, PagingMeta, StatsMeta};
-use crate::schema::{
-    enrich_message, enrich_message_as_hit, enrich_native_fts_hit, enrich_session,
-    project_message_items,
+use crate::cmd::thin_client::SERVER_CAPABILITIES;
+use crate::output::JsonEnvelope;
+use crate::schema::{enrich_message, enrich_session, project_message_items};
+use crate::search_core::{
+    native_search, parse_chat_type, resolve_search_contacts, scan_search, CountBy, SearchOutput,
+    SearchRequest,
 };
+use crate::timeline::{collect_timeline, resolve_timeline_bounds, TimelineOptions};
+use crate::timespec::{self, TimeBound};
 use crate::visibility_projection::{project_contacts_envelope, project_sessions_envelope_enriched};
 
 use super::error::ServeError;
@@ -52,6 +57,7 @@ pub async fn handler_health(
             wxid: state.current_account.wxid.clone(),
             name: state.current_account.name.clone(),
         },
+        capabilities: SERVER_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
     }))
 }
 
@@ -70,8 +76,14 @@ mod tests {
                 wxid: "wxid_me".to_string(),
                 name: "Me".to_string(),
             },
+            capabilities: vec!["search_filters".to_string()],
         })
         .unwrap();
+
+        assert_eq!(
+            payload.get("capabilities"),
+            Some(&serde_json::json!(["search_filters"]))
+        );
 
         assert_eq!(payload.get("ready"), Some(&Value::Bool(true)));
         assert_eq!(
@@ -91,66 +103,111 @@ mod tests {
         );
     }
 
-    fn timeline_params(since: Option<i64>, until: Option<i64>) -> TimelineParams {
-        TimelineParams {
-            since,
-            until,
-            limit: 20,
-            offset: 0,
-            msg_type: None,
-            order: "asc".to_string(),
-            show_hidden: None,
+    fn parse(raw: &str) -> Result<SearchParams, String> {
+        parse_search_params(raw, &chrono::Local::now())
+    }
+
+    #[test]
+    fn search_params_keep_legacy_defaults() {
+        let params = parse("q=hello").unwrap();
+        assert_eq!(params.q, "hello");
+        assert_eq!((params.limit, params.offset), (20, 0));
+        assert_eq!((params.since, params.until), (None, None));
+        assert!(params.in_chats.is_empty() && params.from.is_empty());
+        assert!(!params.from_me);
+        assert_eq!(params.chat_type, None);
+        assert_eq!(params.order, wx_db::SortOrder::Desc);
+        assert_eq!(params.count_by, None);
+    }
+
+    #[test]
+    fn search_params_parse_all_filters() {
+        let params = parse(
+            "q=%E5%91%A8%E6%9C%AB&limit=5&offset=10&since=100&until=200&in=team%40chatroom\
+             &in=Alice&from=Bob&chat_type=group&order=asc&count_by=talker",
+        )
+        .unwrap();
+        assert_eq!(params.q, "周末");
+        assert_eq!((params.limit, params.offset), (5, 10));
+        assert_eq!((params.since, params.until), (Some(100), Some(200)));
+        assert_eq!(params.in_chats, vec!["team@chatroom", "Alice"]);
+        assert_eq!(params.from, vec!["Bob"]);
+        assert_eq!(params.chat_type, Some(wx_db::ChatType::Group));
+        assert_eq!(params.order, wx_db::SortOrder::Asc);
+        assert_eq!(params.count_by, Some(CountBy::Talker));
+
+        assert!(parse("q=x&from_me=1").unwrap().from_me);
+        assert!(parse("q=x&from_me=true").unwrap().from_me);
+        assert!(!parse("q=x&from_me=0").unwrap().from_me);
+    }
+
+    #[test]
+    fn search_params_accept_human_time_forms() {
+        let now = chrono::Local::now();
+        let params = parse_search_params("q=x&since=30d&until=2026-12-01T08:00", &now).unwrap();
+        assert_eq!(params.since, Some(now.timestamp() - 30 * 86_400));
+        assert_eq!(
+            params.until,
+            Some(timespec::parse_time_spec("2026-12-01T08:00", TimeBound::Until, &now).unwrap())
+        );
+    }
+
+    #[test]
+    fn search_params_reject_unknown_and_invalid_values() {
+        let cases = [
+            ("q=x&sinse=1", "unknown parameter: sinse"),
+            ("q=x&show_hidden=1", "unknown parameter: show_hidden"),
+            ("limit=5", "missing required parameter: q"),
+            ("q=x&q=y", "duplicate parameter: q"),
+            ("q=x&limit=abc", "invalid limit"),
+            ("q=x&offset=-1", "invalid offset"),
+            ("q=x&since=soon", "since: invalid time"),
+            (
+                "q=x&since=200&until=100",
+                "since must be less than or equal to until",
+            ),
+            ("q=x&chat_type=channel", "invalid chat_type"),
+            ("q=x&order=newest", "invalid order"),
+            ("q=x&count_by=sender", "invalid count_by"),
+            ("q=x&from_me=yes", "invalid from_me"),
+            (
+                "q=x&from=Bob&from_me=1",
+                "from and from_me cannot be combined",
+            ),
+            ("q=x&in=", "in must not be empty"),
+        ];
+        for (raw, expected) in cases {
+            match parse(raw) {
+                Ok(_) => panic!("{raw} should be rejected"),
+                Err(err) => assert!(err.contains(expected), "{raw}: {err}"),
+            }
         }
     }
 
     #[test]
-    fn timeline_requires_a_bounded_time_range() {
-        assert!(timeline_bounds(&timeline_params(None, Some(20))).is_err());
-        assert!(timeline_bounds(&timeline_params(Some(10), None)).is_err());
-        assert!(timeline_bounds(&timeline_params(Some(20), Some(10))).is_err());
-        match timeline_bounds(&timeline_params(Some(10), Some(20))) {
-            Ok(bounds) => assert_eq!(bounds, (10, 20)),
-            Err(_) => panic!("valid timeline bounds should be accepted"),
-        }
-    }
-
-    fn timeline_message(create_time: i64) -> TimelineMessage {
-        TimelineMessage {
-            sort_seq: create_time,
-            server_id: create_time,
-            msg_type: 1,
-            sub_type: 0,
-            sender: "wxid_other".to_string(),
-            talker: "wxid_other".to_string(),
-            talker_display_name: "Other".to_string(),
-            create_time,
-            status: 0,
-            sender_display_name: "Other".to_string(),
-            direction: wx_context::Direction::detect("wxid_other", "wxid_me"),
-            snippet: create_time.to_string(),
-        }
-    }
-
-    #[test]
-    fn timeline_candidate_trimming_keeps_requested_edge() {
-        let source = [5, 1, 3, 2, 4]
-            .into_iter()
-            .map(timeline_message)
-            .collect::<Vec<_>>();
-
-        let mut asc = source.clone();
-        trim_timeline_candidates(&mut asc, wx_db::SortOrder::Asc, 2, false);
+    fn timeline_chat_type_is_validated() {
+        assert_eq!(parse_optional_chat_type(None), Ok(None));
         assert_eq!(
-            asc.iter().map(|item| item.create_time).collect::<Vec<_>>(),
-            vec![1, 2]
+            parse_optional_chat_type(Some("private")),
+            Ok(Some(wx_db::ChatType::Private))
         );
+        assert!(parse_optional_chat_type(Some("everyone")).is_err());
+    }
+}
 
-        let mut desc = source;
-        trim_timeline_candidates(&mut desc, wx_db::SortOrder::Desc, 2, false);
-        assert_eq!(
-            desc.iter().map(|item| item.create_time).collect::<Vec<_>>(),
-            vec![5, 4]
-        );
+/// Turn axum's plain-text query rejection into the JSON 400 used by every other error.
+fn query_params<T>(result: Result<Query<T>, QueryRejection>) -> Result<T, ServeError> {
+    result
+        .map(|Query(params)| params)
+        .map_err(|rejection| ServeError::InvalidParam(rejection.body_text()))
+}
+
+fn parse_optional_chat_type(value: Option<&str>) -> Result<Option<wx_db::ChatType>, String> {
+    match value {
+        None => Ok(None),
+        Some(raw) => parse_chat_type(raw)
+            .map(Some)
+            .ok_or_else(|| format!("invalid chat_type \"{raw}\": expected private or group")),
     }
 }
 
@@ -308,7 +365,9 @@ pub struct MessageParams {
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
+    #[serde(default, deserialize_with = "timespec::serde_query::since")]
     pub since: Option<i64>,
+    #[serde(default, deserialize_with = "timespec::serde_query::until")]
     pub until: Option<i64>,
     #[serde(rename = "type")]
     pub msg_type: Option<String>,
@@ -323,8 +382,9 @@ pub struct MessageParams {
 
 pub async fn handler_messages(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<MessageParams>,
+    params: Result<Query<MessageParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, ServeError> {
+    let params = query_params(params)?;
     let contact = params
         .contact
         .ok_or_else(|| ServeError::InvalidParam("missing required parameter: contact".into()))?;
@@ -468,7 +528,11 @@ pub async fn handler_messages(
 
 #[derive(Deserialize)]
 pub struct TimelineParams {
+    /// Lower bound. Default: 24 hours before `until`.
+    #[serde(default, deserialize_with = "timespec::serde_query::since")]
     pub since: Option<i64>,
+    /// Upper bound. Default: now.
+    #[serde(default, deserialize_with = "timespec::serde_query::until")]
     pub until: Option<i64>,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -476,88 +540,10 @@ pub struct TimelineParams {
     pub offset: usize,
     #[serde(rename = "type")]
     pub msg_type: Option<String>,
+    pub chat_type: Option<String>,
     #[serde(default = "default_order")]
     pub order: String,
     pub show_hidden: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct TimelineMessage {
-    pub sort_seq: i64,
-    pub server_id: i64,
-    pub msg_type: u32,
-    pub sub_type: u32,
-    pub sender: String,
-    pub talker: String,
-    pub talker_display_name: String,
-    pub create_time: i64,
-    pub status: i32,
-    pub sender_display_name: String,
-    pub direction: wx_context::Direction,
-    pub snippet: String,
-}
-
-impl TimelineMessage {
-    fn from_enriched(message: crate::schema::EnrichedMessage, talker_display_name: String) -> Self {
-        let crate::schema::EnrichedMessage {
-            message,
-            sender_display_name,
-            direction,
-            snippet,
-        } = message;
-        Self {
-            sort_seq: message.sort_seq,
-            server_id: message.server_id,
-            msg_type: message.msg_type,
-            sub_type: message.sub_type,
-            sender: message.sender,
-            talker: message.talker,
-            talker_display_name,
-            create_time: message.create_time,
-            status: message.status,
-            sender_display_name,
-            direction,
-            snippet,
-        }
-    }
-}
-
-fn sort_timeline_messages(messages: &mut [TimelineMessage], order: wx_db::SortOrder) {
-    match order {
-        wx_db::SortOrder::Asc => {
-            messages.sort_unstable_by_key(|item| (item.create_time, item.sort_seq, item.server_id))
-        }
-        wx_db::SortOrder::Desc => messages.sort_unstable_by(|a, b| {
-            (b.create_time, b.sort_seq, b.server_id).cmp(&(a.create_time, a.sort_seq, a.server_id))
-        }),
-    }
-}
-
-fn trim_timeline_candidates(
-    messages: &mut Vec<TimelineMessage>,
-    order: wx_db::SortOrder,
-    keep_limit: usize,
-    force: bool,
-) {
-    if force || messages.len() > keep_limit.saturating_mul(2) {
-        sort_timeline_messages(messages, order);
-        messages.truncate(keep_limit);
-    }
-}
-
-fn timeline_bounds(params: &TimelineParams) -> Result<(i64, i64), ServeError> {
-    let since = params
-        .since
-        .ok_or_else(|| ServeError::InvalidParam("missing required parameter: since".into()))?;
-    let until = params
-        .until
-        .ok_or_else(|| ServeError::InvalidParam("missing required parameter: until".into()))?;
-    if since > until {
-        return Err(ServeError::InvalidParam(
-            "since must be less than or equal to until".into(),
-        ));
-    }
-    Ok((since, until))
 }
 
 /// Read a time-bounded timeline across all conversations in one server request.
@@ -567,107 +553,32 @@ fn timeline_bounds(params: &TimelineParams) -> Result<(i64, i64), ServeError> {
 /// active conversation.
 pub async fn handler_timeline(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<TimelineParams>,
+    params: Result<Query<TimelineParams>, QueryRejection>,
 ) -> Result<impl IntoResponse, ServeError> {
-    let (since, until) = timeline_bounds(&params)?;
+    let params = query_params(params)?;
+    let (since, until) =
+        resolve_timeline_bounds(params.since, params.until, chrono::Utc::now().timestamp())
+            .map_err(ServeError::InvalidParam)?;
+    let options = TimelineOptions {
+        since,
+        until,
+        limit: wx_db::effective_limit(params.limit),
+        offset: params.offset,
+        order: parse_order(&params.order),
+        msg_type: params.msg_type.as_deref().and_then(wx_db::parse_msg_type),
+        chat_type: parse_optional_chat_type(params.chat_type.as_deref())
+            .map_err(ServeError::InvalidParam)?,
+        show_hidden: matches!(params.show_hidden.as_deref(), Some("1") | Some("true")),
+    };
     let db = Arc::clone(&state.db);
     let resolver = Arc::clone(&state.resolver);
     let visibility = Arc::clone(&state.visibility);
     let self_wxid = state.self_wxid.clone();
-    let limit = wx_db::effective_limit(params.limit);
-    let offset = params.offset;
-    let keep_limit = offset.saturating_add(limit);
-    let order = parse_order(&params.order);
-    let msg_type = params.msg_type.as_deref().and_then(wx_db::parse_msg_type);
-    let show_hidden = matches!(params.show_hidden.as_deref(), Some("1") | Some("true"));
 
     let result = tokio::task::spawn_blocking(move || {
         let guard = db.lock().map_err(|e| ServeError::Internal(e.to_string()))?;
-        let sessions = guard
-            .query_sessions(
-                &wx_db::SessionQuery::new()
-                    .limit(wx_db::MAX_QUERY_LIMIT)
-                    .offset(0),
-            )
-            .map_err(|e| ServeError::Db(e.to_string()))?;
-
-        let mut messages = Vec::new();
-        let mut total = 0usize;
-        let mut scanned = 0usize;
-        let mut skipped = sessions.stats.skipped;
-        let mut shard_warnings = Vec::new();
-
-        for session in sessions.items {
-            let talker = session.username;
-            if !show_hidden && visibility.is_hidden_talker(&talker) {
-                continue;
-            }
-
-            let talker_display_name = resolver.display_with_id(&talker);
-            let mut talker_offset = 0usize;
-
-            loop {
-                let mut query = wx_db::MessageQuery::for_talker(&talker)
-                    .since(since)
-                    .until(until)
-                    .limit(wx_db::MAX_QUERY_LIMIT)
-                    .offset(talker_offset)
-                    .order(order);
-                if let Some(mt) = msg_type {
-                    query = query.msg_type(mt);
-                }
-
-                let page = guard
-                    .query_messages(&query)
-                    .map_err(|e| ServeError::Db(e.to_string()))?;
-                let returned = page.items.len();
-                scanned = scanned.saturating_add(page.stats.total_rows);
-                skipped = skipped.saturating_add(page.stats.skipped);
-                shard_warnings.extend(page.shard_warnings);
-
-                let enriched = page
-                    .items
-                    .into_iter()
-                    .map(|message| enrich_message(message, &self_wxid, &resolver))
-                    .collect();
-                let projected = project_message_items(enriched, &talker, &visibility, show_hidden);
-                total = total.saturating_add(projected.len());
-                messages.extend(projected.into_iter().map(|message| {
-                    TimelineMessage::from_enriched(message, talker_display_name.clone())
-                }));
-
-                // Retain only the global candidates needed for this page. The common first-page
-                // path now stays close to 2×limit instead of holding the entire history in memory.
-                trim_timeline_candidates(&mut messages, order, keep_limit, false);
-
-                if returned < wx_db::MAX_QUERY_LIMIT {
-                    break;
-                }
-                talker_offset = talker_offset.saturating_add(returned);
-            }
-        }
-
-        trim_timeline_candidates(&mut messages, order, keep_limit, true);
-        let start = offset.min(total);
-        let items: Vec<_> = messages.into_iter().skip(start).take(limit).collect();
-        let returned = items.len();
-
-        Ok::<_, ServeError>(JsonEnvelope {
-            items,
-            paging: PagingMeta {
-                limit,
-                offset,
-                returned,
-                has_more: start + returned < total,
-                total,
-            },
-            stats: StatsMeta {
-                scanned,
-                skipped,
-                elapsed_ms: None,
-                shard_warnings,
-            },
-        })
+        collect_timeline(&guard, &resolver, &visibility, &self_wxid, &options)
+            .map_err(|e| ServeError::Db(e.to_string()))
     })
     .await
     .map_err(|e| ServeError::Internal(e.to_string()))??;
@@ -679,110 +590,237 @@ pub async fn handler_timeline(
 // Search
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-pub struct SearchParams {
-    q: Option<String>,
-    #[serde(default = "default_limit")]
+/// Query parameters of `GET /api/v1/search`.
+///
+/// Parsed by hand (instead of `Query<T>`) so that `in` / `from` can repeat and
+/// unknown or malformed parameters are rejected rather than silently ignored.
+#[derive(Debug)]
+pub(crate) struct SearchParams {
+    q: String,
     limit: usize,
-    #[serde(default)]
     offset: usize,
+    since: Option<i64>,
+    until: Option<i64>,
+    /// Conversations to search (contact names or wxids, resolved later).
+    in_chats: Vec<String>,
+    /// Senders to match (contact names or wxids, resolved later).
+    from: Vec<String>,
+    from_me: bool,
+    chat_type: Option<wx_db::ChatType>,
+    order: wx_db::SortOrder,
+    count_by: Option<CountBy>,
+}
+
+pub(crate) fn parse_search_params<Tz: chrono::TimeZone>(
+    raw: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<SearchParams, String> {
+    let mut q: Option<String> = None;
+    let mut params = SearchParams {
+        q: String::new(),
+        limit: default_limit(),
+        offset: 0,
+        since: None,
+        until: None,
+        in_chats: Vec::new(),
+        from: Vec::new(),
+        from_me: false,
+        chat_type: None,
+        order: wx_db::SortOrder::Desc,
+        count_by: None,
+    };
+    let mut seen: Vec<String> = Vec::new();
+
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        let repeatable = matches!(key.as_ref(), "in" | "from");
+        if !repeatable {
+            if seen.iter().any(|k| k == key.as_ref()) {
+                return Err(format!("duplicate parameter: {key}"));
+            }
+            seen.push(key.to_string());
+        }
+        match key.as_ref() {
+            "q" => q = Some(value.into_owned()),
+            "limit" => {
+                params.limit = value
+                    .parse()
+                    .map_err(|_| format!("invalid limit \"{value}\": expected a number"))?
+            }
+            "offset" => {
+                params.offset = value
+                    .parse()
+                    .map_err(|_| format!("invalid offset \"{value}\": expected a number"))?
+            }
+            "since" => {
+                params.since = Some(
+                    timespec::parse_time_spec(&value, TimeBound::Since, now)
+                        .map_err(|err| format!("since: {err}"))?,
+                )
+            }
+            "until" => {
+                params.until = Some(
+                    timespec::parse_time_spec(&value, TimeBound::Until, now)
+                        .map_err(|err| format!("until: {err}"))?,
+                )
+            }
+            "in" | "from" => {
+                if value.trim().is_empty() {
+                    return Err(format!("{key} must not be empty"));
+                }
+                if key == "in" {
+                    params.in_chats.push(value.into_owned());
+                } else {
+                    params.from.push(value.into_owned());
+                }
+            }
+            "from_me" => {
+                params.from_me = match value.as_ref() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid from_me \"{other}\": expected 1, true, 0, or false"
+                        ))
+                    }
+                }
+            }
+            "chat_type" => params.chat_type = parse_optional_chat_type(Some(&value))?,
+            "order" => {
+                params.order = match value.as_ref() {
+                    "asc" => wx_db::SortOrder::Asc,
+                    "desc" => wx_db::SortOrder::Desc,
+                    other => {
+                        return Err(format!("invalid order \"{other}\": expected asc or desc"))
+                    }
+                }
+            }
+            "count_by" => {
+                params.count_by = Some(
+                    CountBy::parse(&value)
+                        .ok_or_else(|| format!("invalid count_by \"{value}\": expected talker"))?,
+                )
+            }
+            other => {
+                return Err(format!(
+                    "unknown parameter: {other} (supported: q, limit, offset, since, until, in, \
+                     from, from_me, chat_type, order, count_by)"
+                ))
+            }
+        }
+    }
+
+    params.q = q.ok_or_else(|| "missing required parameter: q".to_string())?;
+    if params.from_me && !params.from.is_empty() {
+        return Err("from and from_me cannot be combined".to_string());
+    }
+    if let (Some(since), Some(until)) = (params.since, params.until) {
+        if since > until {
+            return Err("since must be less than or equal to until".to_string());
+        }
+    }
+    Ok(params)
 }
 
 pub async fn handler_search(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<SearchParams>,
+    RawQuery(raw): RawQuery,
 ) -> Result<impl IntoResponse, ServeError> {
     let search_start = std::time::Instant::now();
-    let q = params
-        .q
-        .ok_or_else(|| ServeError::InvalidParam("missing required parameter: q".into()))?;
+    let params = parse_search_params(raw.as_deref().unwrap_or(""), &chrono::Local::now())
+        .map_err(ServeError::InvalidParam)?;
     let resolver = Arc::clone(&state.resolver);
     let self_wxid = state.self_wxid.clone();
-    let limit = wx_db::effective_limit(params.limit);
-    let offset = params.offset;
 
-    // Phase 1: Try native FTS using the independent connection (NO main DB lock).
-    let fts_conn = state.fts_conn.clone();
-    let q_clone = q.clone();
-    let resolver_clone = Arc::clone(&resolver);
-    let self_wxid_clone = self_wxid.clone();
-    let state_arc = Arc::clone(&state);
-
-    let native_result: Option<Result<JsonEnvelope<_>, ServeError>> = if let Some(fts_mutex) =
-        fts_conn
-    {
-        let result = tokio::task::spawn_blocking(move || {
-            let fts_guard = fts_mutex
-                .lock()
-                .map_err(|e: std::sync::PoisonError<_>| ServeError::Internal(e.to_string()))?;
-            // Lazy-init name2id cache with proper error propagation.
-            let name2id = {
-                let mut cache_guard = state_arc
-                    .name2id_cache
-                    .lock()
-                    .map_err(|e: std::sync::PoisonError<_>| ServeError::Internal(e.to_string()))?;
-                match cache_guard.as_ref() {
-                    Some(map) => map.clone(),
-                    None => {
-                        let loaded = wx_db::native_fts::load_name2id(&fts_guard)
-                            .map_err(|e| ServeError::Db(e.to_string()))?;
-                        *cache_guard = Some(loaded.clone());
-                        loaded
-                    }
-                }
-            };
-            match wx_db::native_fts::search_message_fts_with_cache(
-                &fts_guard,
-                &q_clone,
-                limit,
-                offset,
-                Some(&name2id),
-            ) {
-                Ok(result) => {
-                    let total = result.total_hits;
-                    let items: Vec<_> = result
-                        .hits
-                        .into_iter()
-                        .map(|hit| enrich_native_fts_hit(hit, &self_wxid_clone, &resolver_clone))
-                        .collect();
-                    let returned = items.len();
-                    let has_more = offset + returned < total;
-                    Ok(JsonEnvelope {
-                        items,
-                        paging: crate::output::PagingMeta {
-                            limit,
-                            offset,
-                            returned,
-                            has_more,
-                            total,
-                        },
-                        stats: crate::output::StatsMeta {
-                            scanned: 0,
-                            skipped: 0,
-                            elapsed_ms: Some(search_start.elapsed().as_millis() as u64),
-                            shard_warnings: Vec::new(),
-                        },
-                    })
-                }
-                Err(e) => {
-                    eprintln!("warn: native FTS search failed, falling back to scan: {e}");
-                    Err(ServeError::Internal("fts_failed".into()))
-                }
-            }
+    // Resolve `in` / `from` names to wxids. Only this step needs the main DB lock, and only
+    // when a name filter is present.
+    let (talkers, senders) = if params.in_chats.is_empty() && params.from.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let db = Arc::clone(&state.db);
+        let resolver = Arc::clone(&resolver);
+        let visibility = Arc::clone(&state.visibility);
+        let in_chats = params.in_chats.clone();
+        let from = params.from.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = db.lock().map_err(|e| ServeError::Internal(e.to_string()))?;
+            let talkers = resolve_search_contacts(&in_chats, &resolver, &guard, &visibility)
+                .map_err(ServeError::InvalidParam)?;
+            let senders = resolve_search_contacts(&from, &resolver, &guard, &visibility)
+                .map_err(ServeError::InvalidParam)?;
+            Ok::<_, ServeError>((talkers, senders))
         })
         .await
-        .map_err(|e| ServeError::Internal(e.to_string()))?;
-
-        match result {
-            Ok(envelope) => Some(Ok(envelope)),
-            Err(_) => None, // Fall through to scan
-        }
-    } else {
-        None
+        .map_err(|e| ServeError::Internal(e.to_string()))??
     };
 
-    if let Some(Ok(envelope)) = native_result {
-        return Ok(Json(envelope));
+    let req = Arc::new(SearchRequest {
+        keyword: params.q,
+        filter: wx_db::SearchFilter {
+            since: params.since,
+            until: params.until,
+            talkers,
+            senders: if params.from_me {
+                vec![self_wxid.clone()]
+            } else {
+                senders
+            },
+            chat_type: params.chat_type,
+            order: params.order,
+        },
+        limit: wx_db::effective_limit(params.limit),
+        offset: params.offset,
+        count_by: params.count_by,
+    });
+
+    // Phase 1: Try native FTS using the independent connection (NO main DB lock).
+    if let Some(fts_mutex) = state.fts_conn.clone() {
+        let req = Arc::clone(&req);
+        let resolver = Arc::clone(&resolver);
+        let self_wxid = self_wxid.clone();
+        let state_arc = Arc::clone(&state);
+
+        let native: Result<Option<SearchOutput>, ServeError> =
+            tokio::task::spawn_blocking(move || {
+                let fts_guard = fts_mutex
+                    .lock()
+                    .map_err(|e: std::sync::PoisonError<_>| ServeError::Internal(e.to_string()))?;
+                // Lazy-init name2id cache with proper error propagation.
+                let name2id = {
+                    let mut cache_guard = state_arc.name2id_cache.lock().map_err(
+                        |e: std::sync::PoisonError<_>| ServeError::Internal(e.to_string()),
+                    )?;
+                    match cache_guard.as_ref() {
+                        Some(map) => map.clone(),
+                        None => {
+                            let loaded = wx_db::native_fts::load_name2id(&fts_guard)
+                                .map_err(|e| ServeError::Db(e.to_string()))?;
+                            *cache_guard = Some(loaded.clone());
+                            loaded
+                        }
+                    }
+                };
+                match native_search(
+                    &fts_guard,
+                    Some(&name2id),
+                    &req,
+                    &self_wxid,
+                    &resolver,
+                    &search_start,
+                ) {
+                    Ok(output) => Ok(Some(output)),
+                    Err(e) => {
+                        eprintln!("warn: native FTS search failed, falling back to scan: {e}");
+                        Ok(None)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| ServeError::Internal(e.to_string()))?;
+
+        // Any failure here (including name2id load errors) falls through to phase 2.
+        if let Ok(Some(output)) = native {
+            return Ok(Json(output));
+        }
     }
 
     // Phase 2: Scan fallback — requires main DB lock.
@@ -792,154 +830,47 @@ pub async fn handler_search(
 
         // Try native FTS first using pooled connection.
         // On failure: reopen FTS connection and retry once before falling back to scan.
-        let native_result: Option<wx_db::NativeFtsResult> = {
-            let first_attempt = guard
+        let pooled_search = |guard: &wx_db::WechatDb| {
+            guard
                 .pool()
                 .and_then(|pool| pool.fts_conn())
-                .map(|fts_conn| wx_db::native_fts::search_message_fts(fts_conn, &q, limit, offset));
+                .map(|fts_conn| {
+                    native_search(fts_conn, None, &req, &self_wxid, &resolver, &search_start)
+                })
+        };
 
-            match first_attempt {
-                Some(Ok(r)) => Some(r),
-                Some(Err(e)) => {
-                    // FTS query failed — attempt reopen + retry
-                    eprintln!("warn: native FTS search failed, attempting reopen: {e}");
-                    match guard.reopen_fts() {
-                        Ok(()) => {
-                            // Reopen succeeded — retry query with fresh connection
-                            guard
-                                .pool()
-                                .and_then(|pool| pool.fts_conn())
-                                .and_then(|fts_conn| {
-                                    match wx_db::native_fts::search_message_fts(
-                                        fts_conn, &q, limit, offset,
-                                    ) {
-                                        Ok(r) => Some(r),
-                                        Err(e2) => {
-                                            eprintln!(
-                                                "warn: native FTS search failed after reopen, \
-                                                 falling back to scan: {e2}"
-                                            );
-                                            None
-                                        }
-                                    }
-                                })
-                        }
-                        Err(reopen_err) => {
+        let native_result: Option<SearchOutput> = match pooled_search(&guard) {
+            Some(Ok(output)) => Some(output),
+            Some(Err(e)) => {
+                // FTS query failed — attempt reopen + retry
+                eprintln!("warn: native FTS search failed, attempting reopen: {e}");
+                match guard.reopen_fts() {
+                    Ok(()) => match pooled_search(&guard) {
+                        Some(Ok(output)) => Some(output),
+                        Some(Err(e2)) => {
                             eprintln!(
-                                "warn: FTS reopen failed, falling back to scan: {reopen_err}"
+                                "warn: native FTS search failed after reopen, \
+                                 falling back to scan: {e2}"
                             );
                             None
                         }
+                        None => None,
+                    },
+                    Err(reopen_err) => {
+                        eprintln!("warn: FTS reopen failed, falling back to scan: {reopen_err}");
+                        None
                     }
                 }
-                // No pool or no fts_conn — skip directly to scan fallback
-                None => None,
             }
+            // No pool or no fts_conn — skip directly to scan fallback
+            None => None,
         };
 
-        let (hits, total_hits, scan_scanned, scan_skipped, shard_warnings): (
-            Vec<_>,
-            usize,
-            usize,
-            usize,
-            Vec<wx_db::ShardWarning>,
-        ) = match native_result {
-            Some(result) => {
-                let total = result.total_hits;
-                let items = result
-                    .hits
-                    .into_iter()
-                    .map(|hit| enrich_native_fts_hit(hit, &self_wxid, &resolver))
-                    .collect();
-                (items, total, 0, 0, Vec::new())
-            }
-            None => {
-                // Scan fallback: iterate all sessions and search by keyword.
-                let mut all_sessions = Vec::new();
-                let page_size = wx_db::MAX_QUERY_LIMIT;
-                let mut sess_offset = 0;
-                loop {
-                    let page = guard
-                        .query_sessions(
-                            &wx_db::SessionQuery::new()
-                                .limit(page_size)
-                                .offset(sess_offset),
-                        )
-                        .map_err(|e| ServeError::Db(e.to_string()))?;
-                    if page.items.is_empty() {
-                        break;
-                    }
-                    let done = sess_offset + page.items.len() >= page.stats.total_rows;
-                    sess_offset += page.items.len();
-                    all_sessions.extend(page.items);
-                    if done {
-                        break;
-                    }
-                }
-
-                let mut all_hits: Vec<(wx_db::Message, String)> = Vec::new();
-                let mut total_scanned: usize = 0;
-                let mut total_skipped: usize = 0;
-                let mut all_shard_warnings: Vec<wx_db::ShardWarning> = Vec::new();
-                for session in &all_sessions {
-                    let result = guard
-                        .query_messages(
-                            &wx_db::MessageQuery::for_talker(&session.username)
-                                .keyword(&q)
-                                .limit(wx_db::MAX_QUERY_LIMIT),
-                        )
-                        .map_err(|e| ServeError::Db(e.to_string()))?;
-                    total_scanned += result.stats.total_rows;
-                    total_skipped += result.stats.skipped;
-                    all_shard_warnings.extend(result.shard_warnings);
-                    for msg in result.items {
-                        all_hits.push((msg, session.username.clone()));
-                    }
-                }
-
-                // Sort by (sort_seq DESC, create_time DESC, server_id DESC)
-                all_hits.sort_by(|a, b| {
-                    b.0.sort_seq
-                        .cmp(&a.0.sort_seq)
-                        .then_with(|| b.0.create_time.cmp(&a.0.create_time))
-                        .then_with(|| b.0.server_id.cmp(&a.0.server_id))
-                });
-
-                let total = all_hits.len();
-                let page: Vec<_> = all_hits.into_iter().skip(offset).take(limit).collect();
-                let enriched: Vec<_> = page
-                    .into_iter()
-                    .map(|(m, talker)| enrich_message_as_hit(m, talker, &self_wxid, &resolver))
-                    .collect();
-                (
-                    enriched,
-                    total,
-                    total_scanned,
-                    total_skipped,
-                    all_shard_warnings,
-                )
-            }
-        };
-
-        let returned = hits.len();
-        let has_more = offset + returned < total_hits;
-        let envelope = JsonEnvelope {
-            items: hits,
-            paging: crate::output::PagingMeta {
-                limit,
-                offset,
-                returned,
-                has_more,
-                total: total_hits,
-            },
-            stats: crate::output::StatsMeta {
-                scanned: scan_scanned,
-                skipped: scan_skipped,
-                elapsed_ms: Some(search_start.elapsed().as_millis() as u64),
-                shard_warnings,
-            },
-        };
-        Ok::<_, ServeError>(envelope)
+        match native_result {
+            Some(output) => Ok(output),
+            None => scan_search(&guard, &req, &self_wxid, &resolver, &search_start)
+                .map_err(|e| ServeError::Db(e.to_string())),
+        }
     })
     .await
     .map_err(|e| ServeError::Internal(e.to_string()))??;

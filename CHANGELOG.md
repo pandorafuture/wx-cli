@@ -4,9 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Features
+
+- **Search filters** — `wx-cli search` and `GET /api/v1/search` can narrow results by time (`--since` / `--until`), conversation (`--in`, repeatable, resolved like `query <CONTACT>`), sender (`--from`, or `--from-me` for your own messages), and chat type (`--chat-type private|group`), and can sort oldest-first with `--order asc`. Filters run inside the native full-text index query, and the scan fallback applies the same rules
+- **Per-conversation search summary** — `search --count-by talker` (`count_by=talker` over HTTP) returns each conversation's hit count and most recent hit, ordered by hit count, instead of the matching messages
+- **`timeline` command** — `wx-cli timeline` previews recent messages across all conversations (last 24 hours by default) with `--since`, `--until`, `--type`, `--chat-type`, `--order`, `--limit`, `--offset`, `--format`, and `--show-hidden`. It reuses a running server and falls back to a local query like the other read commands
+- **Human-friendly time arguments** — `--since` / `--until` on `query`, `search`, `timeline`, and `export` (and `since` / `until` on the `messages`, `timeline`, and `search` endpoints) accept relative offsets such as `30d`, `12h`, `90m` and local dates such as `2026-12-01` or `2026-12-01T08:00`, in addition to Unix seconds. Invalid values fail with a message listing the accepted forms
+
 ### Changed
 
+- `GET /api/v1/timeline` no longer requires `since` and `until`: `until` defaults to now and `since` to 24 hours before `until`. It also accepts `chat_type=private|group`
+- `GET /api/v1/search` rejects unknown query parameters and invalid values with HTTP 400 instead of silently ignoring them
+- `GET /api/v1/health` reports a `capabilities` list. The CLI checks it before sending filtered `search` or `timeline --chat-type` requests, so an older running server is never asked for filters it would ignore: the query runs locally instead (or fails under `--server-only`)
+
 - Accept WeChat 4.1.7 and newer for key extraction instead of maintaining a fixed version-prefix allowlist.
+
+### Maintenance
+
+- Make the CLI integration tests and a month-formatting unit test independent of a server running on the default port and of the local time zone
 
 ## [0.7.4] - 2026-07-22
 

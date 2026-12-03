@@ -4,9 +4,24 @@
 
 ## [未发布]
 
+### 功能
+
+- **搜索过滤** — `wx-cli search` 和 `GET /api/v1/search` 支持按时间（`--since` / `--until`）、会话（`--in`，可重复，解析方式与 `query <联系人>` 一致）、发送人（`--from`，或用 `--from-me` 只看自己发出的消息）、私聊/群聊（`--chat-type private|group`）过滤，并可用 `--order asc` 按时间正序。过滤在微信自带全文索引的查询里完成，全量扫描回退路径采用同一套规则
+- **按会话汇总搜索结果** — `search --count-by talker`（HTTP 为 `count_by=talker`）不返回消息，改为返回每个会话的命中数和最近一次命中时间，按命中数排序
+- **`timeline` 命令** — `wx-cli timeline` 跨全部会话预览最近消息（默认最近 24 小时），支持 `--since`、`--until`、`--type`、`--chat-type`、`--order`、`--limit`、`--offset`、`--format`、`--show-hidden`；和其他查询命令一样优先复用已运行的 server，不可用时回退本地直查
+- **人类可读的时间参数** — `query`、`search`、`timeline`、`export` 的 `--since` / `--until`（以及 `messages`、`timeline`、`search` 端点的 `since` / `until`）除 Unix 秒外，还接受 `30d`、`12h`、`90m` 这类相对时间，以及 `2026-12-01`、`2026-12-01T08:00` 这类本机时区的日期；非法值会报错并列出可用写法
+
 ### 变更
 
+- `GET /api/v1/timeline` 不再要求同时传 `since` 和 `until`：`until` 默认为现在，`since` 默认为 `until` 之前 24 小时；另支持 `chat_type=private|group`
+- `GET /api/v1/search` 遇到不认识的查询参数或非法取值返回 HTTP 400，不再静默忽略
+- `GET /api/v1/health` 新增 `capabilities` 列表。CLI 在发送带过滤的 `search` 或 `timeline --chat-type` 请求前会先检查它，因此不会向旧版 server 发送它会忽略的过滤条件：改为本地直查（`--server-only` 时直接报错）
+
 - 密钥提取改为支持 WeChat 4.1.7 及以上版本，不再维护固定版本前缀白名单。
+
+### 维护
+
+- CLI 集成测试和一个按月格式化的单测不再受默认端口上正在运行的 server 以及本机时区影响
 
 ## [0.7.4] - 2026-07-22
 

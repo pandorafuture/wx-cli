@@ -5,6 +5,15 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:9100";
+
+/// `/api/v1/search` understands `since`, `until`, `in`, `from`, `from_me`, `chat_type`,
+/// `order`, and `count_by` (older servers silently ignore them).
+pub const CAP_SEARCH_FILTERS: &str = "search_filters";
+/// `/api/v1/timeline` understands `chat_type` (older servers silently ignore it).
+pub const CAP_TIMELINE_FILTERS: &str = "timeline_filters";
+/// Capabilities advertised by this build's server in `/api/v1/health`.
+pub const SERVER_CAPABILITIES: &[&str] = &[CAP_SEARCH_FILTERS, CAP_TIMELINE_FILTERS];
+
 const CONNECT_TIMEOUT_MS: u64 = 250;
 const READ_TIMEOUT_MS: u64 = 1_500;
 
@@ -99,6 +108,17 @@ impl ThinClientDecision {
     }
 }
 
+/// How to handle a healthy server that lacks a capability the request depends on.
+///
+/// Sending the request anyway would return unfiltered data, so it is never sent:
+/// auto mode answers locally, `--server-only` fails with an actionable message.
+pub fn missing_capability_decision(mode: ServerMode) -> ThinClientDecision {
+    match mode {
+        ServerMode::ServerOnly => ThinClientDecision::Fail,
+        ServerMode::Auto | ServerMode::Disabled => ThinClientDecision::FallbackToLocal,
+    }
+}
+
 #[derive(Debug)]
 pub struct ThinClientError {
     pub kind: ThinClientErrorKind,
@@ -145,6 +165,8 @@ impl std::error::Error for ThinClientError {}
 #[derive(serde::Deserialize)]
 struct HealthPayload {
     ready: bool,
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 pub struct ThinClient {
@@ -162,6 +184,11 @@ impl ThinClient {
     }
 
     pub fn probe_health(&self) -> Result<(), ThinClientError> {
+        self.probe_capabilities().map(|_| ())
+    }
+
+    /// Health probe that also returns the capabilities the server advertises.
+    pub fn probe_capabilities(&self) -> Result<Vec<String>, ThinClientError> {
         let query: Vec<(String, String)> = Vec::new();
         let health: HealthPayload = self.get_json("/api/v1/health", &query)?;
         if !health.ready {
@@ -170,7 +197,7 @@ impl ThinClient {
                 "server health check reported ready=false",
             ));
         }
-        Ok(())
+        Ok(health.capabilities)
     }
 
     pub fn get_json<T: DeserializeOwned>(

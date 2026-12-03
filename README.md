@@ -179,6 +179,12 @@ wx-cli sessions --limit 10             # 最近会话
 wx-cli contacts --search 张三           # 搜索联系人
 wx-cli query 张三 --limit 20            # 查某人的消息
 wx-cli search 周末 --limit 20           # 全局关键词搜索
+wx-cli search 周末 --since 30d --chat-type group    # 只搜最近 30 天的群聊
+wx-cli search 周末 --in 爬山群 --from 张三           # 限定会话和发送人
+wx-cli search 周末 --count-by talker    # 这个词在哪些会话各出现几次
+wx-cli timeline                         # 预览所有会话最近 24 小时的消息
+wx-cli timeline --since 2h --chat-type private      # 最近 2 小时的私聊
+wx-cli query 张三 --since 7d --until 2026-12-01     # 按时间范围过滤
 wx-cli query 张三 --type text           # 按消息类型过滤
 wx-cli query 周末爬山群                  # 群聊消息
 wx-cli export 张三 -o /tmp/export --all --format json  # 导出会话
@@ -212,7 +218,11 @@ REST 端点：`/api/v1/health`、`/api/v1/sessions`、`/api/v1/contacts`、`/api
 
 会话与联系人 JSON 在本地数据库有记录时会返回可选的 `avatar_url`，可用于展示个人或群聊头像；没有头像字段的旧数据库会省略该值。
 
-其中 `/api/v1/timeline?since=<unix>&until=<unix>` 可在一次请求中读取时间范围内所有会话的消息，适合 Agent 记忆补全、归档和批处理，避免逐会话反复调用。
+其中 `/api/v1/timeline` 可在一次请求中读取时间范围内所有会话的消息，适合 Agent 记忆补全、归档和批处理，避免逐会话反复调用。`since`、`until` 都可省略（默认最近 24 小时），并支持 `chat_type=private|group`；命令行对应 `wx-cli timeline`。
+
+`/api/v1/search` 支持 `since`、`until`、`in`、`from`、`from_me`、`chat_type`、`order`、`count_by=talker`，遇到不认识的参数返回 400。
+
+`--since` / `--until`（命令行和 HTTP 的 `since` / `until`）除 Unix 秒外，还接受 `30d`、`12h`、`90m` 这类相对时间，以及 `2026-12-01`、`2026-12-01T08:00` 这类本机时区的日期。
 
 所有查询命令加 `--format json` 可获取 JSON 格式输出。
 
@@ -230,7 +240,8 @@ REST 端点：`/api/v1/health`、`/api/v1/sessions`、`/api/v1/contacts`、`/api
 | `wx-cli sessions` | 最近会话列表 |
 | `wx-cli contacts --search <名字>` | 搜索联系人 |
 | `wx-cli query <联系人>` | 查询消息 |
-| `wx-cli search <关键词>` | 全局搜索 |
+| `wx-cli search <关键词>` | 全局搜索（可按时间、会话、发送人、私聊/群聊过滤，或按会话汇总命中数） |
+| `wx-cli timeline` | 跨会话预览最近消息（默认最近 24 小时） |
 | `wx-cli export <联系人>` | 导出会话 |
 | `wx-cli watch` | 实时监听新消息 |
 | `wx-cli decode-image <路径>` | 解密图片 |
@@ -253,7 +264,7 @@ ignore_contacts = ["wxid_xxx", "12345@chatroom"]
 ignore_tags = ["同事", "客户"]
 ```
 
-本地命令支持 `--show-hidden` 忽略隐藏规则查看完整结果。`search` 当前不会自动应用隐藏配置。
+本地命令支持 `--show-hidden` 忽略隐藏规则查看完整结果。`timeline` 默认遵守隐藏规则；`search` 当前不会自动应用隐藏配置。
 
 ## 文件路径
 

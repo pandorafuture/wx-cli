@@ -9,7 +9,10 @@ mod cmd;
 pub(crate) mod contact_id;
 mod output;
 pub(crate) mod schema;
+pub(crate) mod search_core;
 pub(crate) mod settings;
+pub(crate) mod timeline;
+pub(crate) mod timespec;
 mod util;
 mod version;
 pub(crate) mod visibility_projection;
@@ -211,11 +214,11 @@ enum Commands {
         /// 32-byte hex key (overrides KeyStore lookup)
         #[arg(short, long)]
         key: Option<String>,
-        /// Start time (Unix seconds)
-        #[arg(long, conflicts_with_all = ["around_sort_seq", "around_server_id", "after_sort_seq"])]
+        /// Start time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_since_arg, conflicts_with_all = ["around_sort_seq", "around_server_id", "after_sort_seq"])]
         since: Option<i64>,
-        /// End time (Unix seconds)
-        #[arg(long, conflicts_with_all = ["around_sort_seq", "around_server_id", "after_sort_seq"])]
+        /// End time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01 = end of that day, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_until_arg, conflicts_with_all = ["around_sort_seq", "around_server_id", "after_sort_seq"])]
         until: Option<i64>,
         /// Message type filter (text/image/voice/video/emoji/app/system/revoke or numeric, e.g. 49)
         #[arg(long = "type")]
@@ -270,11 +273,11 @@ enum Commands {
         /// 32-byte hex key (overrides KeyStore lookup)
         #[arg(short, long)]
         key: Option<String>,
-        /// Start time filter (Unix seconds)
-        #[arg(long)]
+        /// Start time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_since_arg)]
         since: Option<i64>,
-        /// End time filter (Unix seconds)
-        #[arg(long)]
+        /// End time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01 = end of that day, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_until_arg)]
         until: Option<i64>,
         /// Maximum number of results (overridden by --all)
         #[arg(long, default_value = "50")]
@@ -317,6 +320,31 @@ enum Commands {
         /// 32-byte hex key (overrides KeyStore lookup)
         #[arg(short, long)]
         key: Option<String>,
+        /// Start time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_since_arg)]
+        since: Option<i64>,
+        /// End time: Unix seconds, relative (30d, 12h, 90m), or local date (2026-12-01 = end of that day, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_until_arg)]
+        until: Option<i64>,
+        /// Only search this conversation (contact name, wxid, or chatroom ID; repeatable)
+        #[arg(long = "in", value_name = "CONTACT")]
+        in_chats: Vec<String>,
+        /// Only messages sent by this contact (name or wxid; repeatable)
+        #[arg(long, value_name = "SENDER", conflicts_with = "from_me")]
+        from: Vec<String>,
+        /// Only messages sent by me
+        #[arg(long)]
+        from_me: bool,
+        /// Only search private chats or group chats
+        #[arg(long, value_enum)]
+        chat_type: Option<ChatTypeArg>,
+        /// Sort order by time
+        #[arg(long, default_value = "desc", value_enum)]
+        order: SortOrderArg,
+        /// Summarize instead of listing messages: `talker` prints hit count and latest hit
+        /// per conversation, most hits first (--limit/--offset page through conversations)
+        #[arg(long, value_enum)]
+        count_by: Option<CountByArg>,
         /// Maximum number of results (overridden by --all)
         #[arg(long, default_value = "20")]
         limit: usize,
@@ -329,6 +357,50 @@ enum Commands {
         /// Output format
         #[arg(long, default_value = "text", value_enum)]
         format: OutputFormat,
+
+        #[command(flatten)]
+        server: ServerRoutingArgs,
+    },
+    /// Preview recent messages across all conversations (default: last 24 hours)
+    Timeline {
+        /// WeChat data directory (auto-detect if omitted)
+        #[arg(short, long)]
+        data_dir: Option<PathBuf>,
+        /// Account directory name or base account ID
+        #[arg(long)]
+        account: Option<String>,
+        /// 32-byte hex key (overrides KeyStore lookup)
+        #[arg(short, long)]
+        key: Option<String>,
+        /// Start time, default 24 hours before --until: Unix seconds, relative (30d, 12h,
+        /// 90m), or local date (2026-12-01, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_since_arg)]
+        since: Option<i64>,
+        /// End time, default now: Unix seconds, relative (30d, 12h, 90m), or local date
+        /// (2026-12-01 = end of that day, 2026-12-01T08:00)
+        #[arg(long, value_parser = timespec::parse_until_arg)]
+        until: Option<i64>,
+        /// Message type filter (text/image/voice/video/emoji/app/system/revoke or numeric, e.g. 49)
+        #[arg(long = "type")]
+        msg_type: Option<String>,
+        /// Only private chats or group chats
+        #[arg(long, value_enum)]
+        chat_type: Option<ChatTypeArg>,
+        /// Maximum number of results
+        #[arg(long, default_value = "50")]
+        limit: usize,
+        /// Pagination offset
+        #[arg(long, default_value = "0")]
+        offset: usize,
+        /// Sort order by time
+        #[arg(long, default_value = "desc", value_enum)]
+        order: SortOrderArg,
+        /// Output format
+        #[arg(long, default_value = "text", value_enum)]
+        format: OutputFormat,
+        /// Show hidden contacts (bypass contact hiding rules)
+        #[arg(long)]
+        show_hidden: bool,
 
         #[command(flatten)]
         server: ServerRoutingArgs,
@@ -512,6 +584,34 @@ pub enum ExportFormat {
 pub enum SortOrderArg {
     Asc,
     Desc,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ChatTypeArg {
+    Private,
+    Group,
+}
+
+impl From<ChatTypeArg> for wx_db::ChatType {
+    fn from(v: ChatTypeArg) -> Self {
+        match v {
+            ChatTypeArg::Private => wx_db::ChatType::Private,
+            ChatTypeArg::Group => wx_db::ChatType::Group,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CountByArg {
+    Talker,
+}
+
+impl From<CountByArg> for search_core::CountBy {
+    fn from(v: CountByArg) -> Self {
+        match v {
+            CountByArg::Talker => search_core::CountBy::Talker,
+        }
+    }
 }
 
 impl From<SortOrderArg> for wx_db::SortOrder {
@@ -735,19 +835,68 @@ async fn main() {
             data_dir,
             account,
             key,
+            since,
+            until,
+            in_chats,
+            from,
+            from_me,
+            chat_type,
+            order,
+            count_by,
             limit,
             offset,
             all,
             format,
             server,
         } => cmd::search::cmd_search(
-            &keyword,
+            cmd::search::SearchArgs {
+                keyword,
+                since,
+                until,
+                in_chats,
+                from,
+                from_me,
+                chat_type: chat_type.map(Into::into),
+                order: order.into(),
+                count_by: count_by.map(Into::into),
+                limit,
+                offset,
+                all,
+            },
             data_dir,
             account,
             key,
+            format,
+            server.into(),
+        ),
+        Commands::Timeline {
+            data_dir,
+            account,
+            key,
+            since,
+            until,
+            msg_type,
+            chat_type,
             limit,
             offset,
-            all,
+            order,
+            format,
+            show_hidden,
+            server,
+        } => cmd::timeline::cmd_timeline(
+            cmd::timeline::TimelineArgs {
+                since,
+                until,
+                msg_type,
+                chat_type: chat_type.map(Into::into),
+                limit,
+                offset,
+                order: order.into(),
+                show_hidden,
+            },
+            data_dir,
+            account,
+            key,
             format,
             server.into(),
         ),

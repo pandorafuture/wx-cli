@@ -216,6 +216,9 @@ pub struct ServerHealthPayload {
     pub worker_id: String,
     pub cli_version: String,
     pub current_account: RuntimeAccountState,
+    /// Optional API features this server supports (absent on older servers).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
