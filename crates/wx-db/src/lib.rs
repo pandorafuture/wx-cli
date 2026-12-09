@@ -37,6 +37,7 @@ mod open;
 mod pool;
 mod sessions;
 pub mod shard_metadata;
+mod sns;
 mod xml_extract;
 
 pub use error::{DbError, ShardWarning};
@@ -48,6 +49,11 @@ pub use native_fts::{
 };
 pub use open::{open_readonly_connection, WechatDb};
 pub use pool::ShardPool;
+pub use sns::{
+    count_moments, load_contact_names, load_interactions, load_moment_rows, open_sns_db,
+    parse_moment, parse_moments, signed_id, Moment, MomentArchive, MomentComment,
+    MomentInteractions, MomentMedia, MomentMeta, MomentStats, TEXT_LIMIT,
+};
 pub use xml_extract::extract_quote_fromusr;
 
 // Test-only helpers for building protobuf fixtures.

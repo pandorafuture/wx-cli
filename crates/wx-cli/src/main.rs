@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+use crate::cmd::moments::MomentsAction;
 use crate::cmd::server::ServerAction;
 use crate::cmd::thin_client::ThinClientCliArgs;
 
@@ -95,6 +96,11 @@ enum Commands {
     Media {
         #[command(subcommand)]
         action: MediaAction,
+    },
+    /// Moments (朋友圈) operations (offline HTML export)
+    Moments {
+        #[command(subcommand)]
+        action: MomentsAction,
     },
     /// Watch for real-time session changes in an encrypted WeChat database
     Watch {
@@ -679,6 +685,7 @@ async fn main() {
             KeyAction::Scan => cmd::key::cmd_key_scan(),
         },
         Commands::Media { action } => cmd::media::cmd_media(action),
+        Commands::Moments { action } => cmd::moments::cmd_moments(action),
         Commands::Watch {
             key,
             data_dir,

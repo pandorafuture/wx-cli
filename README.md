@@ -188,6 +188,8 @@ wx-cli query 张三 --since 7d --until 2026-12-01     # 按时间范围过滤
 wx-cli query 张三 --type text           # 按消息类型过滤
 wx-cli query 周末爬山群                  # 群聊消息
 wx-cli export 张三 -o /tmp/export --all --format json  # 导出会话
+wx-cli moments export -o /tmp/moments       # 导出朋友圈为可搜索的 HTML 备份
+wx-cli moments export --me-only -o /tmp/me  # 只导出自己的朋友圈
 wx-cli watch --poll --poll-ms 3000      # 实时监听新消息
 ```
 
@@ -243,6 +245,7 @@ REST 端点：`/api/v1/health`、`/api/v1/sessions`、`/api/v1/contacts`、`/api
 | `wx-cli search <关键词>` | 全局搜索（可按时间、会话、发送人、私聊/群聊过滤，或按会话汇总命中数） |
 | `wx-cli timeline` | 跨会话预览最近消息（默认最近 24 小时） |
 | `wx-cli export <联系人>` | 导出会话 |
+| `wx-cli moments export` | 导出朋友圈为可搜索的 HTML 备份（需先 `wx-cli decrypt`） |
 | `wx-cli watch` | 实时监听新消息 |
 | `wx-cli decode-image <路径>` | 解密图片 |
 | `wx-cli media extract-voice` | 提取语音 |

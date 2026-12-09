@@ -9,6 +9,7 @@ pub mod export_task;
 pub mod info;
 pub mod key;
 pub mod media;
+pub mod moments;
 pub mod paths;
 pub mod query;
 pub mod search;
