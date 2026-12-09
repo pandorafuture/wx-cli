@@ -62,6 +62,8 @@ description: Use when the user asks about their WeChat messages, contacts, conve
 | **导出会话（JSON，默认并行）** | `wx-cli export <联系人> -o <目录> --all --format json` |
 | 忽略隐藏配置导出会话 | `wx-cli export <联系人> -o <目录> --all --show-hidden` |
 | 导出（无媒体） | `wx-cli export <联系人> -o <目录> --all --no-media` |
+| **导出朋友圈 HTML 备份** | `wx-cli moments export -o <目录>` |
+| 只导出自己的朋友圈 | `wx-cli moments export --me-only -o <目录>` |
 | **启动 HTTP API** | `wx-cli server run` |
 | 查看 HTTP 服务状态 | `wx-cli server status` |
 | 停止 HTTP 服务 | `wx-cli server stop` |
@@ -274,6 +276,17 @@ wx-cli export 张三 -o /tmp/export/ --all --show-emoji            # 显示表�
 ```
 
 **排序默认 `asc`**（时间正序），与 `query` 默认 `desc` 相反。
+
+### 6a. 导出朋友圈备份
+
+```bash
+wx-cli decrypt                                            # 前提：已解密缓存中存在 sns.db
+wx-cli moments export -o /tmp/moments                     # 全部朋友圈 → 可搜索 HTML
+wx-cli moments export --me-only -o /tmp/moments           # 只导出自己的
+wx-cli moments export --limit 100 -o /tmp/moments         # 限制条数
+```
+
+数据源为 wx-cli 解密缓存中的 `db_storage/sns/sns.db`，输出 `moments.js` + `index.html`（自包含静态页，支持全文搜索、作者筛选、仅自己切换；点击卡片展开全文、媒体链接、赞和评论）。作者显示名取 contact.db 的备注/昵称，可用 `--names <json>` 覆盖。
 
 ### 7. 图片解密与转码
 
