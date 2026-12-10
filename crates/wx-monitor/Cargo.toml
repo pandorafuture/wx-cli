@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 wx-decrypt = { path = "../wx-decrypt" }
 wx-db      = { path = "../wx-db" }
-notify         = "8"
+notify         = "9"
 tokio          = { version = "1", features = ["rt", "sync", "time"] }
 futures-core   = "0.3"
 tempfile       = "3"
